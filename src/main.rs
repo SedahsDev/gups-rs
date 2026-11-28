@@ -29,7 +29,9 @@ use std::process;
 use std::time::Instant;
 
 #[cfg(feature = "ucc")]
-use comm::{allreduce_u64, atomic_xor_remote, barrier, create_multiprocess, progress};
+use comm::{
+    allreduce_u64, atomic_xor_remote, barrier, create_multiprocess, progress, unpack_remote_keys,
+};
 use rng::{lfsr_step, starts};
 use table::{apply_update, init_table};
 
@@ -154,9 +156,12 @@ fn run_multi(table_size_log: Option<u64>, num_updates_arg: Option<u64>) {
     // We build a slice over the UCX-allocated pointer for local updates/verify.
     let table_bytes = local_table_size as usize * std::mem::size_of::<u64>();
     let (_rank, _size, comm_ctx) = create_multiprocess(std::ptr::null_mut(), table_bytes);
-    let table: &mut [u64] = unsafe {
-        std::slice::from_raw_parts_mut(comm_ctx.table_ptr, local_table_size as usize)
-    };
+    // Unpack the exchanged rkeys on the peers' endpoints. `comm_keys` borrows
+    // `comm_ctx` (a remote key must be destroyed before its endpoint), so it
+    // must be dropped first — keep it in this scope, after `comm_ctx`.
+    let comm_keys = unpack_remote_keys(&comm_ctx);
+    let table: &mut [u64] =
+        unsafe { std::slice::from_raw_parts_mut(comm_ctx.table_ptr, local_table_size as usize) };
     init_table(table, global_start);
 
     if rank == 0 {
@@ -175,11 +180,9 @@ fn run_multi(table_size_log: Option<u64>, num_updates_arg: Option<u64>) {
         );
     }
 
-
-
     // Barrier to ensure all connections and rkey exchanges are ready
     barrier(&comm_ctx);
-    
+
     // WARMUP PHASE (fix for issue #10 and #13):
     // Perform a warmup set of updates before the timed loop to:
     // 1. Avoid first-touch / registration cost contaminating results
@@ -187,22 +190,25 @@ fn run_multi(table_size_log: Option<u64>, num_updates_arg: Option<u64>) {
     // 3. Warm up CPU caches and frequency scaling
     let warmup_iterations = std::cmp::min(num_updates / 10, 1000);
     if rank == 0 {
-        eprintln!("[gups-rs] WARMUP: performing {} warmup updates...", warmup_iterations);
+        eprintln!(
+            "[gups-rs] WARMUP: performing {} warmup updates...",
+            warmup_iterations
+        );
     }
     let mut warmup_ran = starts(4 * global_start) as i64;
     let local_mask = local_table_size - 1;
     let proc_mask = size as i64 - 1;
-    
+
     for _iteration in 0..warmup_iterations {
         warmup_ran = lfsr_step(warmup_ran);
         let remote_proc = ((warmup_ran >> log_table_local) & proc_mask) as usize;
         let datum = warmup_ran as u64;
-        
+
         if remote_proc == rank {
             apply_update(table, datum, local_mask);
         } else {
             let target_offset = (datum & local_mask) as usize;
-            atomic_xor_remote(&comm_ctx, remote_proc, target_offset, datum);
+            atomic_xor_remote(&comm_ctx, &comm_keys, remote_proc, target_offset, datum);
         }
     }
     // Quiet + barrier to ensure warmup completes
@@ -210,15 +216,18 @@ fn run_multi(table_size_log: Option<u64>, num_updates_arg: Option<u64>) {
     if rank == 0 {
         eprintln!("[gups-rs] WARMUP: done");
     }
-    
+
     // Initialize RNG for timed phase
     let mut ran = starts(4 * global_start) as i64;
     let local_mask = local_table_size - 1;
     let proc_mask = size as i64 - 1;
-    
+
     // Timed update phase
     let start = Instant::now();
-    eprintln!("[gups-rs] STEP: update loop start, {} iters", proc_num_updates);
+    eprintln!(
+        "[gups-rs] STEP: update loop start, {} iters",
+        proc_num_updates
+    );
 
     for _iteration in 0..proc_num_updates {
         ran = lfsr_step(ran);
@@ -232,7 +241,7 @@ fn run_multi(table_size_log: Option<u64>, num_updates_arg: Option<u64>) {
             // Remote update — RMA atomic XOR on peer's table
             let target_offset = (datum & local_mask) as usize;
             let xor_value = datum;
-            atomic_xor_remote(&comm_ctx, remote_proc, target_offset, xor_value);
+            atomic_xor_remote(&comm_ctx, &comm_keys, remote_proc, target_offset, xor_value);
         }
 
         // Periodically progress to ensure remote atomics complete
