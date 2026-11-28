@@ -17,6 +17,11 @@
 //! is unique. UCC invokes the allgather in lockstep across ranks, so the counter
 //! stays synchronized.
 //!
+//! The callbacks are described to UCC through the native
+//! [`ucc::team::UccOobColl`] wrapper — no `ucc::bindings` types are used
+//! (ucc-rs #60). Status codes are the crate's safe [`ucc::UccStatus`] /
+//! [`ucc::UccError`] values, converted with `to_raw()` for the C ABI.
+//!
 //! # Safety
 //! These callbacks are invoked from C (UCC) across the FFI boundary, so they
 //! must never panic (a panic cannot unwind through C). All fallible work is
@@ -26,10 +31,9 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pmix::{commit, fence, get_value, put_value, GLOBAL, PmixClient, PmixValueBuilder};
-use ucc::bindings::{
-    ucc_oob_coll, ucc_status_t, ucc_status_t_UCC_ERR_NO_MESSAGE, ucc_status_t_UCC_OK,
-};
+use pmix::{GLOBAL, PmixClient, PmixValueBuilder, commit, fence, get_value, put_value};
+use ucc::team::UccOobColl;
+use ucc::{UccError, UccStatus};
 
 /// Key prefix for OOB allgather chunks. Each rank publishes under
 /// `gups.ucc.oob.<call_id>.<rank>`.
@@ -44,24 +48,30 @@ struct OobCtx {
     n_eps: u32,
 }
 
-/// Build a UCC OOB collective struct backed by PMIx.
+/// Build a native UCC OOB collective descriptor backed by PMIx.
 ///
 /// `client` must be a connected PMIx client. The returned struct holds a raw
 /// pointer to `client` (and the team size) in `coll_info`, so the caller must
 /// keep `client` alive for as long as the OOB is used.
-pub unsafe fn pmix_oob(client: &PmixClient, rank: u32, n_eps: u32) -> ucc_oob_coll {
+///
+/// # Safety
+///
+/// `client` must stay alive (and connected) for the whole lifetime of the
+/// returned `UccOobColl` and the UCC context/team created with it: UCC invokes
+/// the callbacks with the stored pointer at context/team-creation time.
+pub unsafe fn pmix_oob(client: &PmixClient, rank: u32, n_eps: u32) -> UccOobColl {
     let ctx = Box::into_raw(Box::new(OobCtx {
         client: client as *const PmixClient,
         n_eps,
     }));
-    let mut oob: ucc_oob_coll = std::mem::zeroed();
-    oob.allgather = Some(pmix_oob_allgather);
-    oob.req_test = Some(pmix_oob_req_test);
-    oob.req_free = Some(pmix_oob_req_free);
-    oob.coll_info = ctx as *mut c_void;
-    oob.n_oob_eps = n_eps;
-    oob.oob_ep = rank;
-    oob
+    UccOobColl {
+        allgather: Some(pmix_oob_allgather),
+        req_test: Some(pmix_oob_req_test),
+        req_free: Some(pmix_oob_req_free),
+        coll_info: ctx as *mut c_void,
+        n_oob_eps: n_eps as usize,
+        oob_ep: rank as usize,
+    }
 }
 
 /// Synchronous allgather: each rank's `size`-byte `src_buf` is gathered into
@@ -72,63 +82,66 @@ unsafe extern "C" fn pmix_oob_allgather(
     size: usize,
     allgather_info: *mut c_void,
     request: *mut *mut c_void,
-) -> ucc_status_t {
+) -> i32 {
     // Never panic across the FFI boundary — catch everything and return an error.
-    let result = std::panic::catch_unwind(|| {
-        let ctx = &*(allgather_info as *const OobCtx);
-        let client = &*ctx.client;
-        let rank = client.require_rank();
-        let n_eps = ctx.n_eps;
-        let call_id = OOB_CALL_ID.fetch_add(1, Ordering::SeqCst);
+    // (Edition 2024: the unsafe ops are wrapped in an explicit block.)
+    let result = unsafe {
+        std::panic::catch_unwind(|| {
+            let ctx = &*(allgather_info as *const OobCtx);
+            let client = &*ctx.client;
+            let rank = client.require_rank();
+            let n_eps = ctx.n_eps;
+            let call_id = OOB_CALL_ID.fetch_add(1, Ordering::SeqCst);
 
-        // Publish our chunk under a unique key for THIS call.
-        let key = CString::new(format!("{}{}.{}", OOB_KEY_PREFIX, call_id, rank)).unwrap();
-        let chunk = std::slice::from_raw_parts(src_buf as *const u8, size);
-        let mut val = PmixValueBuilder::new()
-            .byte_object(chunk)
-            .expect("oob byte_object")
-            .build()
-            .expect("oob build");
-        put_value(GLOBAL, &key, &mut val).expect("oob put");
-        commit().expect("oob commit");
+            // Publish our chunk under a unique key for THIS call.
+            let key = CString::new(format!("{}{}.{}", OOB_KEY_PREFIX, call_id, rank)).unwrap();
+            let chunk = std::slice::from_raw_parts(src_buf as *const u8, size);
+            let mut val = PmixValueBuilder::new()
+                .byte_object(chunk)
+                .expect("oob byte_object")
+                .build()
+                .expect("oob build");
+            put_value(GLOBAL, &key, &mut val).expect("oob put");
+            commit().expect("oob commit");
 
-        // Fence to make all puts visible to all ranks.
-        let my_proc = client.require_proc();
-        fence(&my_proc, None).expect("oob fence");
+            // Fence to make all puts visible to all ranks.
+            let my_proc = client.require_proc();
+            fence(&my_proc, None).expect("oob fence");
 
-        // Read every peer's chunk into recv_buf at offset oob_ep * size.
-        let recv = std::slice::from_raw_parts_mut(recv_buf as *mut u8, size * n_eps as usize);
-        for peer in 0..n_eps {
-            let peer_key_bytes = format!("{}{}.{}\0", OOB_KEY_PREFIX, call_id, peer);
-            let peer_proc = client.proc_with_nspace(peer).expect("oob proc");
-            let val = get_value(&peer_proc, peer_key_bytes.as_bytes(), None).expect("oob get");
-            let bytes = val.bytes_copy();
-            // Guard against a peer publishing a different-length chunk.
-            if bytes.len() != size {
-                return Err(());
+            // Read every peer's chunk into recv_buf at offset oob_ep * size.
+            let recv = std::slice::from_raw_parts_mut(recv_buf as *mut u8, size * n_eps as usize);
+            for peer in 0..n_eps {
+                let peer_key_bytes = format!("{}{}.{}\0", OOB_KEY_PREFIX, call_id, peer);
+                let peer_proc = client.proc_with_nspace(peer).expect("oob proc");
+                let val = get_value(&peer_proc, peer_key_bytes.as_bytes(), None).expect("oob get");
+                let bytes = val.bytes_copy();
+                // Guard against a peer publishing a different-length chunk.
+                if bytes.len() != size {
+                    return Err(());
+                }
+                recv[peer as usize * size..(peer as usize + 1) * size].copy_from_slice(&bytes);
             }
-            recv[peer as usize * size..(peer as usize + 1) * size].copy_from_slice(&bytes);
-        }
 
-        // Synchronous: mark the request complete immediately.
-        if !request.is_null() {
-            *request = std::ptr::null_mut();
-        }
-        Ok(())
-    });
+            // Synchronous: mark the request complete immediately.
+            if !request.is_null() {
+                *request = std::ptr::null_mut();
+            }
+            Ok(())
+        })
+    };
 
     match result {
-        Ok(Ok(())) => ucc_status_t_UCC_OK,
-        _ => ucc_status_t_UCC_ERR_NO_MESSAGE,
+        Ok(Ok(())) => UccStatus::OK.to_raw(),
+        _ => UccError::ErrNoMessage.to_raw(),
     }
 }
 
 /// Synchronous OOB: request is always complete.
-unsafe extern "C" fn pmix_oob_req_test(_request: *mut c_void) -> ucc_status_t {
-    ucc_status_t_UCC_OK
+unsafe extern "C" fn pmix_oob_req_test(_request: *mut c_void) -> i32 {
+    UccStatus::OK.to_raw()
 }
 
 /// Free an OOB request (no-op for synchronous implementation).
-unsafe extern "C" fn pmix_oob_req_free(_request: *mut c_void) -> ucc_status_t {
-    ucc_status_t_UCC_OK
+unsafe extern "C" fn pmix_oob_req_free(_request: *mut c_void) -> i32 {
+    UccStatus::OK.to_raw()
 }

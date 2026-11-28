@@ -13,6 +13,8 @@
 use std::ffi::CString;
 
 #[cfg(feature = "ucc")]
+use ucx_sys::Completion;
+#[cfg(feature = "ucc")]
 use ucx_sys::RequestParamBuilder;
 #[cfg(feature = "ucc")]
 use ucx_sys::context;
@@ -32,6 +34,17 @@ use pmix::{
     GLOBAL, PmixClient, PmixValueBuilder, RANK_WILDCARD, commit, fence, get_value,
     info_with_string_key, put_value,
 };
+
+// Native ucc-rs API (no `ucc::bindings` — ucc-rs #60): the safe types moved
+// behind their owning modules when the bindgen module became pub(crate).
+#[cfg(feature = "ucc")]
+use ucc::collective::{CollectiveBuilder, DataType, UccCollectiveType, UccReductionOp};
+#[cfg(feature = "ucc")]
+use ucc::context::{UccContext, UccContextParams};
+#[cfg(feature = "ucc")]
+use ucc::lib_init::UccLib;
+#[cfg(feature = "ucc")]
+use ucc::team::{UccTeam, UccTeamParams};
 
 /// Owns a live [`PmixClient`] and disconnects on drop.
 #[cfg(feature = "ucc")]
@@ -81,7 +94,11 @@ pub struct CommCtx {
     ucc_context: UccContext,
     /// UCC library handle for collective operations.
     ucc_lib: UccLib,
-    remote_rkeys: Vec<Option<RemoteKey>>,
+    /// Packed remote keys (framed rkey wire format) for each peer's table,
+    /// exchanged via PMIx. Unpacked into [`RemoteKeys`] by
+    /// [`unpack_remote_keys`] — a live `RemoteKey` borrows the endpoint it
+    /// was unpacked on, so it cannot be stored here next to `endpoints`.
+    packed_rkeys: Vec<Vec<u8>>,
     remote_table_addrs: Vec<u64>,
     _memh: memh::MemHandle,
     /// UCX endpoints — `None` for self (rank == peer), `Some(ep)` for remote peers.
@@ -91,6 +108,44 @@ pub struct CommCtx {
     /// PMIx session — kept alive for the lifetime of this CommCtx.
     /// Drop disconnects (PMIx_Finalize).
     _pmix_ctx: PmixSession,
+}
+
+/// Remote keys for the peers' tables, unpacked on the peers' endpoints.
+///
+/// Borrows the endpoints owned by the [`CommCtx`] this was unpacked from
+/// (UCX requires a remote key to be destroyed before the endpoint it was
+/// unpacked on; the borrow makes violating that order a compile error), so it
+/// must not outlive the `CommCtx`. Unpack once after `create_multiprocess`
+/// and pass it to [`atomic_xor_remote`].
+#[cfg(feature = "ucc")]
+pub struct RemoteKeys<'a> {
+    keys: Vec<Option<RemoteKey<'a>>>,
+}
+
+impl<'a> RemoteKeys<'a> {
+    /// The unpacked key for `peer`, or `None` for the self rank.
+    #[cfg(feature = "ucc")]
+    pub fn rkey(&self, peer: usize) -> Option<&RemoteKey<'a>> {
+        self.keys.get(peer).and_then(|slot| slot.as_ref())
+    }
+}
+
+/// Unpack the PMIx-exchanged packed rkeys on the peers' endpoints.
+///
+/// Must be called after `create_multiprocess` (the endpoints must exist and
+/// be connected) and before the first [`atomic_xor_remote`].
+#[cfg(feature = "ucc")]
+pub fn unpack_remote_keys(comm: &CommCtx) -> RemoteKeys<'_> {
+    let mut keys: Vec<Option<RemoteKey<'_>>> = (0..comm.size).map(|_| None).collect();
+    for (peer, slot) in keys.iter_mut().enumerate() {
+        if peer == comm.rank {
+            continue; // No self-endpoint — local updates are direct memory access
+        }
+        let endpoint = comm.endpoints[peer].as_ref().expect("endpoint for peer");
+        let rkey = RemoteKey::unpack(endpoint, &comm.packed_rkeys[peer]).expect("rkey unpack");
+        *slot = Some(rkey);
+    }
+    RemoteKeys { keys }
 }
 
 /// Resolve the PMIx server URI from the local URI file for standalone clients.
@@ -147,7 +202,7 @@ fn resolve_pmix_server_uri() -> Option<String> {
 /// 8. Initializes UCC library, context, and team for collective operations
 /// 9. Returns a CommCtx ready for atomic XOR operations and collectives
 #[cfg(feature = "ucc")]
-pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, usize, CommCtx) {
+pub fn create_multiprocess(_table_base: *mut u64, table_bytes: usize) -> (usize, usize, CommCtx) {
     // 1. Initialize PMIx — gets our rank.
     // Reuse process session if a probe already connected (main.rs multiproc path).
     // When under prterun: connect_new(None) discovers the server via env vars.
@@ -161,7 +216,7 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
     };
     let pmix_ctx = PmixSession(pmix_client);
     let rank = pmix_ctx.require_rank() as usize;
-    let my_proc = pmix_ctx.require_proc();
+    let _my_proc = pmix_ctx.require_proc();
 
     // 2. Query PMIX_JOB_SIZE via wildcard proc for total process count
     // Fall back to PMIX_SIZE env var if PMIx doesn't publish it
@@ -178,15 +233,15 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
     eprintln!("[gups-rs] PMIx rank={}, size={}", rank, size);
 
     // 3. Initialize UCX context
-        // Tag + Rma — Amo64 not needed as a context flag; amo_xor64 works on RMA
-        // endpoints without explicit Amo64 feature.
-        // NOTE: do NOT request UCP_FEATURE_EXPORTED_MEMH here. That feature forces
-        // UCX's RMA lane selection to require UCT_MD_FLAG_REG (select.c), which
-        // sysv/posix shared-memory transports do not advertise — so on a no-RDMA
-        // box the EP create fails with "no memory registration". Without it, UCX
-        // falls through to the "allocated" pass (UCT_MD_FLAG_ALLOC) and selects
-        // sysv/posix for the RMA lane. We use the legacy pack_rkey/ep_rkey_unpack
-        // path, so EXPORTED_MEMH is not needed.
+    // Tag + Rma — Amo64 not needed as a context flag; amo_xor64 works on RMA
+    // endpoints without explicit Amo64 feature.
+    // NOTE: do NOT request UCP_FEATURE_EXPORTED_MEMH here. That feature forces
+    // UCX's RMA lane selection to require UCT_MD_FLAG_REG (select.c), which
+    // sysv/posix shared-memory transports do not advertise — so on a no-RDMA
+    // box the EP create fails with "no memory registration". Without it, UCX
+    // falls through to the "allocated" pass (UCT_MD_FLAG_ALLOC) and selects
+    // sysv/posix for the RMA lane. We use the legacy pack_rkey/ep_rkey_unpack
+    // path, so EXPORTED_MEMH is not needed.
     let features = context::Flags::Tag | context::Flags::Rma | context::Flags::Amo64;
     let ctx_params = context::ParamsBuilder::new()
         .features(features)
@@ -213,7 +268,10 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
         .length(table_bytes)
         .flags(2 | 8); // UCP_MEM_MAP_ALLOCATE | UCP_MEM_MAP_SYMMETRIC_RKEY
     let memh = memh::MemHandle::map(&uctx, &mut mem_params).expect("Memory registration");
-    eprintln!("[gups-rs] mem_map OK, addr={:p}", memh.query().expect("q").address());
+    eprintln!(
+        "[gups-rs] mem_map OK, addr={:p}",
+        memh.query().expect("q").address()
+    );
 
     // 6. Pack own worker address (now advertises the sm transport)
     eprintln!("[gups-rs] STEP: about to pack_address");
@@ -319,16 +377,11 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
         }
     }
 
-    // 13. Unpack remote rkeys from cached memh data
-    let mut remote_rkeys: Vec<Option<RemoteKey>> = (0..size).map(|_| None).collect();
-    for peer in 0..size {
-        if peer == rank {
-            continue;
-        }
-        let rkey = RemoteKey::unpack(endpoints[peer].as_ref().unwrap(), &peer_memh_data[peer])
-            .expect("rkey unpack");
-        remote_rkeys[peer] = Some(rkey);
-    }
+    // 13. Keep the peers' packed rkeys (framed wire format) for
+    // `unpack_remote_keys`. A live `RemoteKey` borrows the endpoint it was
+    // unpacked on, so the unpacked keys live in `RemoteKeys`, outside the
+    // `CommCtx` that owns the endpoints, and borrow it instead.
+    let packed_rkeys: Vec<Vec<u8>> = peer_memh_data;
 
     // 14. Flush all endpoints (skip self)
     let flush_param = RequestParamBuilder::new().no_imm_cmpl().build();
@@ -348,7 +401,7 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
     let oob = unsafe { crate::oob::pmix_oob(&pmix_ctx, rank as u32, size as u32) };
 
     // Create UCC context with the OOB.
-    let mut ucc_ctx_params = ucc::context::UccContextParams::default();
+    let mut ucc_ctx_params = UccContextParams::default();
     ucc_ctx_params.with_oob(oob);
     let ucc_context =
         UccContext::with_params(ucc_lib.clone(), ucc_ctx_params).expect("UCC context create");
@@ -359,7 +412,7 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
     ucc_team_params.with_oob(oob);
     // UCC requires params.ep to match oob.oob_ep (the rank). The default is 0,
     // which only matches rank 0 — set it to our rank.
-    ucc_team_params.inner_mut().ep = rank as u64;
+    ucc_team_params.with_ep(rank as u64);
     let ucc_team =
         UccTeam::with_params(ucc_context.clone(), ucc_team_params).expect("UCC team create");
 
@@ -370,10 +423,13 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
         rank,
         size,
         table_ptr,
+        ucc_team,
+        ucc_context,
+        ucc_lib,
         context: uctx,
         worker,
         endpoints,
-        remote_rkeys,
+        packed_rkeys,
         remote_table_addrs,
         _memh: memh,
         _pmix_ctx: pmix_ctx,
@@ -384,50 +440,58 @@ pub fn create_multiprocess(table_base: *mut u64, table_bytes: usize) -> (usize, 
 /// Perform an atomic XOR on a remote peer's table entry.
 ///
 /// For local updates (peer == rank), this falls through to direct memory access
-/// in the main benchmark loop — callers should check `peer == rank` before calling.
+/// in the main benchmark loop — callers should check `peer == rank` before
+/// calling. `keys` must have been unpacked from `comm` via
+/// [`unpack_remote_keys`].
 #[cfg(feature = "ucc")]
-pub fn atomic_xor_remote(comm: &CommCtx, peer: usize, offset: usize, value: u64) {
+pub fn atomic_xor_remote(
+    comm: &CommCtx,
+    keys: &RemoteKeys<'_>,
+    peer: usize,
+    offset: usize,
+    value: u64,
+) {
     let remote_addr = comm.remote_table_addrs[peer] + (offset * std::mem::size_of::<u64>()) as u64;
-    let rkey = comm.remote_rkeys[peer].as_ref().expect("rkey for peer");
+    let rkey = keys.rkey(peer).expect("rkey for peer");
     let ep = comm.endpoints[peer].as_ref().expect("endpoint for peer");
 
-    // UCX requires the datatype to be set on the atomic op request
-    // (UCP_OP_ATTR_FIELD_DATATYPE) — otherwise ucp_atomic_op_nbx fails with
-    // "missing atomic operation datatype". Use a contiguous 8-byte datatype
-    // for the 64-bit XOR.
-    let mut param_builder = RequestParamBuilder::new();
-    param_builder.datatype(ucx_sys::dt::dt_make_contig(8));
-    let param = param_builder.build();
-    let result = ep.amo_xor64(value, remote_addr, rkey, &param);
+    // The ucx-sys amo API sets the contiguous element datatype itself
+    // (UCP_OP_ATTR_FIELD_DATATYPE with a contiguous u64) and owns the operand
+    // until the request completes, so a plain request param is enough.
+    let param = RequestParamBuilder::new().build();
+    let result = ep.amo_xor64(&comm.worker, value, remote_addr, rkey, &param);
     match result {
         Err(e) => {
             eprintln!(
-                "atomic_xor64 failed on peer {} offset {}: {:?}",
+                "atomic_xor64 failed on peer {} offset {}: {}",
                 peer, offset, e
             );
         }
-        Ok(Some(req)) => {
-            // Non-blocking op returned an in-flight request. We must keep it
-            // alive and progress until it completes — dropping it would free
-            // the request and abandon the atomic before it lands on the remote
-            // table (this was silently losing ~50% of remote updates).
-            let req = req;
+        Ok(Completion::Immediate(())) => {
+            // Completed synchronously (UCS_OK). UCX may still have the update
+            // in flight locally; the flush below guarantees remote visibility.
+        }
+        Ok(Completion::Pending(request)) => {
+            // Non-blocking op returned an in-flight request. Poll it to
+            // completion — `try_complete` never progresses the worker, so
+            // progress between polls. Dropping an in-flight request would
+            // cancel it and hand the operand back (this was silently losing
+            // ~50% of remote updates before the requests were polled).
+            let mut pending = request;
             loop {
-                match req.check_finished() {
-                    Ok(true) => break,
-                    Ok(false) => {
+                match pending.try_complete() {
+                    Ok(Ok(())) => break,
+                    Ok(Err(status)) => {
+                        eprintln!("atomic_xor64 request error: {}", status);
+                        break;
+                    }
+                    Err(still) => {
+                        pending = still;
                         progress(comm);
                         std::thread::yield_now();
                     }
-                    Err(e) => {
-                        eprintln!("atomic_xor64 request error: {:?}", e);
-                        break;
-                    }
                 }
             }
-        }
-        Ok(None) => {
-            // Completed synchronously (UCS_OK).
         }
     }
 
@@ -435,20 +499,27 @@ pub fn atomic_xor_remote(comm: &CommCtx, peer: usize, offset: usize, value: u64)
     // on this EP are known to be delivered to the remote side before we return.
     // Without this, a later barrier can complete while an in-flight atomic is
     // still buffered, and it lands AFTER verification reads the table.
-    let flush_req = ep.flush_nbx();
-    if !flush_req.is_live() {
-        return;
-    }
-    loop {
-        match flush_req.check_finished() {
-            Ok(true) => break,
-            Ok(false) => {
-                progress(comm);
-                std::thread::yield_now();
-            }
-            Err(e) => {
-                eprintln!("ep flush failed on peer {}: {:?}", peer, e);
-                break;
+    let flush_param = RequestParamBuilder::new().build();
+    match ep.flush(&comm.worker, &flush_param) {
+        Err(e) => {
+            eprintln!("ep flush failed on peer {}: {}", peer, e);
+        }
+        Ok(Completion::Immediate(())) => {}
+        Ok(Completion::Pending(request)) => {
+            let mut pending = request;
+            loop {
+                match pending.try_complete() {
+                    Ok(Ok(())) => break,
+                    Ok(Err(failed)) => {
+                        eprintln!("ep flush failed on peer {}: {}", peer, failed.status);
+                        break;
+                    }
+                    Err(still) => {
+                        pending = still;
+                        progress(comm);
+                        std::thread::yield_now();
+                    }
+                }
             }
         }
     }
@@ -468,7 +539,9 @@ pub fn progress(comm: &CommCtx) {
 ///
 /// Uses `init` + `post` + poll `test()` (synchronous). `ucc_collective_init_and_post`
 /// is not implemented in this UCC build, so we init, post, then spin on `test()`
-/// until the collective completes.
+/// until the collective completes. `test()` is the safe status poll — it maps
+/// the raw request status and records completion so the request is finalized
+/// on drop instead of leaked.
 pub fn barrier(comm: &CommCtx) {
     let mut stub = [0u8];
     let mut req = CollectiveBuilder::new(UccCollectiveType::Barrier)
@@ -477,19 +550,18 @@ pub fn barrier(comm: &CommCtx) {
         .init(&comm.ucc_team)
         .expect("UCC barrier init");
     req.post().expect("UCC barrier post");
-    // Spin until the collective completes (poll the raw request status).
-    // Must progress the UCX worker so the UCC collective can make progress.
+    // Spin until the collective completes. Must progress the UCC context —
+    // UCC collectives use their own internal UCP transport, so the gups-rs
+    // UCX worker progress is not enough.
     loop {
-        let done = unsafe {
-            (*req.request()).status == ucc::bindings::ucc_status_t_UCC_OK
-        };
-        if done {
-            break;
+        match req.test() {
+            Ok(true) => break,
+            Ok(false) => {
+                comm.ucc_context.progress();
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("UCC barrier failed: {}", e),
         }
-        // Progress the UCC context (UCC collectives use their own internal
-        // UCP transport, so the gups-rs UCX worker progress is not enough).
-        comm.ucc_context.progress();
-        std::thread::yield_now();
     }
     let _ = req.finalize();
 }
@@ -509,24 +581,23 @@ pub fn allreduce_u64(comm: &CommCtx, value: u64) -> u64 {
     let mut req = CollectiveBuilder::new(UccCollectiveType::Allreduce)
         .with_inplace(bytes)
         .with_count(1)
-        .with_dtype(8) // UCC_DT_UINT64 (DataType::Uint64)
+        .with_dtype(DataType::Uint64) // UCC_DT_UINT64
         .with_reduction_op(UccReductionOp::Sum)
         .init(&comm.ucc_team)
         .expect("UCC allreduce init");
     req.post().expect("UCC allreduce post");
-    // Spin until the collective completes (poll the raw request status).
-    // Must progress the UCX worker so the UCC collective can make progress.
+    // Spin until the collective completes. Must progress the UCC context —
+    // UCC collectives use their own internal UCP transport, so the gups-rs
+    // UCX worker progress is not enough.
     loop {
-        let done = unsafe {
-            (*req.request()).status == ucc::bindings::ucc_status_t_UCC_OK
-        };
-        if done {
-            break;
+        match req.test() {
+            Ok(true) => break,
+            Ok(false) => {
+                comm.ucc_context.progress();
+                std::thread::yield_now();
+            }
+            Err(e) => panic!("UCC allreduce failed: {}", e),
         }
-        // Progress the UCC context (UCC collectives use their own internal
-        // UCP transport, so the gups-rs UCX worker progress is not enough).
-        comm.ucc_context.progress();
-        std::thread::yield_now();
     }
     let _ = req.finalize();
     buf[0]
@@ -538,12 +609,22 @@ pub fn allreduce_u64(comm: &CommCtx, value: u64) -> u64 {
 fn flush_ep_blocking(worker: &worker::Worker, ep: &ep::Ep, param: &ucx_sys::RequestParam) {
     // Flush via the endpoint by flushing the worker — UCX flush is worker-wide
     // but we call it once per endpoint to be safe in the original pattern.
-    // Actually, worker.flush() flushes all AM/RMA on this worker.
-    let req = worker.flush(param);
-    if let Ok(Some(r)) = req {
-        while !r.check_finished().unwrap_or(false) {
-            worker.progress();
-        }
+    // Actually, worker.flush() flushes all AM/RMA on this worker. The result
+    // is a Completion: an inline completion needs no polling, a pending one is
+    // an owning request driven to completion with worker progress (`try_complete`
+    // never progresses by itself).
+    match worker.flush(param) {
+        Ok(Completion::Immediate(())) => {}
+        Ok(Completion::Pending(mut request)) => loop {
+            match request.try_complete() {
+                Ok(_) => break,
+                Err(still) => {
+                    request = still;
+                    worker.progress();
+                }
+            }
+        },
+        Err(e) => eprintln!("worker flush failed: {}", e),
     }
     let _ = ep; // ep passed for API compatibility
 }
@@ -597,8 +678,14 @@ mod tests {
         assert_eq!(ctx.rank, rank);
         assert_eq!(ctx.size, size);
         assert_eq!(ctx.endpoints.len(), size);
-        assert_eq!(ctx.remote_rkeys.len(), size);
+        assert_eq!(ctx.packed_rkeys.len(), size);
         assert_eq!(ctx.remote_table_addrs.len(), size);
+        let keys = unpack_remote_keys(&ctx);
+        assert!(keys.rkey(rank).is_none(), "self rank has no rkey");
+        assert!(
+            (0..size).all(|peer| peer == rank || keys.rkey(peer).is_some()),
+            "every non-self rank must have an unpacked rkey"
+        );
     }
 
     /// atomic_xor_remote performs XOR on a peer's table entry.
@@ -613,12 +700,15 @@ mod tests {
         let table_bytes = 1024 * std::mem::size_of::<u64>();
 
         let (_rank, _size, ctx) = create_multiprocess(table_ptr, table_bytes);
+        let keys = unpack_remote_keys(&ctx);
 
-        // XOR with self (peer == rank) — should work since self EP exists
-        atomic_xor_remote(&ctx, ctx.rank, 0, 0xDEADBEEF);
-        progress(&ctx);
-        // XOR against ourselves exercises the same remote-atomic path a peer
-        // would use, without needing a second process to observe it.
+        // There is no self-endpoint, so exercise the remote-atomic path against
+        // a real peer when one exists.
+        if ctx.size > 1 {
+            let peer = (ctx.rank + 1) % ctx.size;
+            atomic_xor_remote(&ctx, &keys, peer, 0, 0xDEADBEEF);
+            progress(&ctx);
+        }
     }
 
     /// barrier() completes without panic using UCC collective.
@@ -676,9 +766,9 @@ mod tests {
 
         assert_eq!(ctx.endpoints.len(), size, "endpoints array size mismatch");
         assert_eq!(
-            ctx.remote_rkeys.len(),
+            ctx.packed_rkeys.len(),
             size,
-            "remote_rkeys array size mismatch"
+            "packed_rkeys array size mismatch"
         );
         assert_eq!(
             ctx.remote_table_addrs.len(),
