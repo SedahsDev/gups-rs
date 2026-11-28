@@ -72,7 +72,10 @@ jobs:
           set -euxo pipefail
           git clone --depth 1 --branch v6.1.0 https://github.com/openpmix/openpmix.git openpmix
           cd openpmix
-          # The v6.1.0 tag tree has no generated configure: build it first.
+          # The v6.1.0 tag tree has no generated configure AND carries a
+          # config/oac gitlink submodule the shallow clone leaves empty:
+          # autogen.pl dies with "Missing submodule files" without this init.
+          git submodule update --init --recursive
           ./autogen.pl
           ./configure --prefix="$PMIX_PREFIX"
           make -j"$(nproc)"
