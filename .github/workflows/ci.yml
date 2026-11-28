@@ -55,11 +55,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: SedahsDev/openshmem-rs
-          # This port consumes the consumer-surface API from openshmem-rs#42
-          # (AllocMode::Allocate symmetric heap, malloc_local_ptr, nb-RMA,
-          # new collectives). On this branch check out the PR head so CI can
-          # pass; on main runs use main, which carries the same surface once
-          # openshmem-rs#42 merges. Merge order: openshmem-rs#42 first.
+          # openshmem-rs main carries the consumer-surface API this port
+          # depends on (AllocMode::Allocate symmetric heap, malloc_local_ptr,
+          # nb-RMA, new collectives — merged in openshmem-rs#42).
           ref: main
           path: workflow/openshmem-rs
 

@@ -83,18 +83,14 @@ impl Table {
     ///
     /// Same completion semantics as [`Table::xor_remote`].
     pub fn add_remote(&self, pe: usize, index: usize, value: u64) {
-        eprintln!("A1: add_remote pe={pe} enter");
         let byte_offset = self.offset + index * std::mem::size_of::<u64>();
-        eprintln!("A2: pre-atomic offset={byte_offset}");
         if let Err(error) = rma::atomic_add::<u64>(pe, byte_offset, value) {
             eprintln!("atomic add failed on PE {pe} index {index}: {error}");
             return;
         }
-        eprintln!("A3: post-atomic, pre-flush");
         if let Err(error) = rma::quiet_pe(pe) {
             eprintln!("completion flush failed on PE {pe}: {error}");
         }
-        eprintln!("A4: post-flush");
     }
 }
 
@@ -119,21 +115,18 @@ pub fn barrier() {
 /// Deviation from the port plan (documented in the PR body). The plan
 /// called for `coll::reduce::<u64>(Sum, ..)`, but (a) the reduction-op enum
 /// comes from the UCC crate, which openshmem does not re-export, so with
-/// openshmem as the ONLY dependency gups-rs cannot name the `Sum` variant;
-/// and (b) the allgather alternative (`coll::collect` + local sum) returns
-/// wrong data under a real multi-PE DVM (openshmem-rs#42's collective
-/// surface was never DVM-tested upstream; its own ignored DVM tests
-/// segfault / return `ErrNotSupported` there). This reduction rides the
-/// proven surface instead: every non-root PE atomically adds its value
-/// into PE 0's `slot` (a symmetric scratch allocation), and PE 0 reads the
-/// total locally after a barrier.
+/// openshmem as the ONLY dependency gups-rs cannot name the `Sum` variant
+/// (openshmem does not re-export it), so `coll::reduce` is out of reach.
+/// The protocol instead: every NON-root PE atomically adds its value into
+/// PE 0's `slot` (a symmetric scratch allocation) and flushes; after the
+/// barrier the slot therefore holds the non-root sum, and the root ADDS ITS
+/// OWN value to the read — it never atomic-adds into the slot, which would
+/// race with its local read.
 pub fn reduce_sum_to_root(slot: &Table, value: u64) -> u64 {
     let root = 0;
     // Ensure PE 0's slot is zeroed (callers zero it at allocation) before
     // any PE adds into it.
-    eprintln!("[pe?] stage1-pre-barrier");
     barrier();
-    eprintln!("[pe?] stage2-post-barrier1");
     if my_pe().expect("my_pe") as usize != root {
         slot.add_remote(root, 0, value);
     }
@@ -142,9 +135,7 @@ pub fn reduce_sum_to_root(slot: &Table, value: u64) -> u64 {
     // (that would race with its own local read), so its value must be
     // summed here. Without this the verification total silently counts
     // only the non-root PEs' errors.
-    eprintln!("[pe?] stage3-post-add-pre-barrier2");
     barrier();
-    eprintln!("[pe?] stage4-post-barrier2");
     if my_pe().expect("my_pe") as usize == root {
         // SAFETY: the slot's local pointer was validated against the
         // registered symmetric heap by `malloc_local_ptr` and stays valid
@@ -251,17 +242,12 @@ mod tests {
     #[test]
     #[ignore = "requires a PMIx launcher (prterun) for multi-process setup"]
     fn test_allreduce_u64_multiprocess() {
-        eprintln!("T1: pre-init");
         shmem_or_live();
-        eprintln!("T2: post-init");
 
         let rank = my_pe().expect("my_pe") as u64;
         let size = n_pes().expect("n_pes") as u64;
-        eprintln!("T3: rank={rank} size={size}");
         let mut slot = Table::alloc(1).expect("reduce slot");
-        eprintln!("T4: post-alloc");
         slot.as_mut_slice()[0] = 0;
-        eprintln!("T5: post-zero");
 
         // Each rank contributes rank + 1 (NONZERO on the root too, so the
         // test actually proves the root sums its own contribution).
@@ -270,7 +256,7 @@ mod tests {
             let expected: u64 = (0..size).map(|r| r + 1).sum();
             assert_eq!(
                 result, expected,
-                "rooted SUM should equal the sum of all ranks"
+                "rooted SUM should equal the sum of (rank + 1) across all ranks"
             );
         } else {
             assert_eq!(result, 0, "non-root PEs have no defined total");
