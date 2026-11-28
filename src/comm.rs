@@ -113,10 +113,10 @@ pub fn barrier() {
 /// total. Only PE 0's return value is meaningful; other PEs get 0.
 ///
 /// Deviation from the port plan (documented in the PR body). The plan
-/// called for `coll::reduce::<u64>(Sum, ..)`, but (a) the reduction-op enum
+/// called for `coll::reduce::<u64>(Sum, ..)`, but the reduction-op enum
 /// comes from the UCC crate, which openshmem does not re-export, so with
 /// openshmem as the ONLY dependency gups-rs cannot name the `Sum` variant
-/// (openshmem does not re-export it), so `coll::reduce` is out of reach.
+/// and `coll::reduce` is out of reach.
 /// The protocol instead: every NON-root PE atomically adds its value into
 /// PE 0's `slot` (a symmetric scratch allocation) and flushes; after the
 /// barrier the slot therefore holds the non-root sum, and the root ADDS ITS
