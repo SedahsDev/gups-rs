@@ -17,3 +17,20 @@ categories = ["science"]
 # and ucc are consumed transitively through openshmem and are never named
 # from this crate.
 openshmem = { path = "../openshmem-rs", features = ["collectives"] }
+
+# Release profile: cross-crate inlining matters for this benchmark. The
+# openshmem/ucx-rs wrapper stack sits on the per-update hot path, and
+# without LTO the cross-crate calls stay real indirect call frames. A
+# Ghidra audit of the no-LTO binary (sha256 e6c911ae...) found three GOT
+# call frames per update: hot_peer_and_address, quiet_pe, and the AMO
+# post thunk. Fat LTO + one codegen unit inlines the peer lookup and the
+# post thunk (direct ucp_atomic_post@plt in the LTO binary, sha256
+# 8634724e...); quiet_pe REMAINS a direct call — verified by
+# disassembly of both binaries. Measured delta on that pair: 0.0412 ->
+# 0.0490 GUP/s np2 smoke median (+19%, interleaved A/B, Beast) — note
+# those binaries predate openshmem-rs #48's Single-mode worker, so this
+# is the LTO delta on the pre-#48 (mutex) openshmem, not the zero-lock
+# path.
+[profile.release]
+lto = "fat"
+codegen-units = 1
