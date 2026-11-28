@@ -43,8 +43,12 @@ pub fn verify_table(
 
     // Replay all processes' update streams
     for proc_rank in 0..num_procs {
-        // Initialize RNG for this process
-        let mut ran = starts(4 * global_start + proc_rank * 4);
+        // Each process's RNG stream starts where main seeds it:
+        // starts(4 * local_table_size * rank) — i.e. 4 * its own global
+        // start. (Replaying against this process's global start, as an
+        // earlier revision did, never matched the generated streams for
+        // more than one rank.)
+        let mut ran = starts(4 * local_table_size * proc_rank);
 
         for _ in 0..proc_num_updates {
             ran = lfsr_step(ran);

@@ -2,24 +2,18 @@
 name = "gups-rs"
 version = "0.1.0"
 edition = "2024"
-description = "GUPS (Global Update Performance) benchmark in Rust using UCX"
+description = "GUPS (Global Update Performance) benchmark in Rust on openshmem-rs"
 license = "BSD-3-Clause"
 readme = "README.md"
-keywords = ["gups", "hpc", "benchmark", "ucx"]
+keywords = ["gups", "hpc", "benchmark", "openshmem", "shmem"]
 categories = ["science"]
 
 [dependencies]
-libc = "0.2"
-# OpenSHMEM owns lifecycle and collectives; direct bindings remain only for the
-# external Vec<u64> table fallback documented in comm.rs.
-openshmem = { path = "../openshmem-rs" }
-ucx-sys = { path = "../ucx-rs" }
-pmix = { path = "../pmix-rs" }
-
-[features]
-default = ["ucc"]
-ucc = ["dep:ucc", "openshmem/collectives"]
-
-[dependencies.ucc]
-path = "../ucc-rs"
-optional = true
+# openshmem-rs is the ONLY communication dependency. It owns the PMIx
+# bootstrap, the UCX context/worker/endpoint/rkey plumbing, the symmetric
+# heap (the GUPS table lives in a UCX-allocated segment via
+# SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx), and — through the `collectives`
+# feature — the UCC-backed barrier and allgather used here. ucx-sys, pmix,
+# and ucc are consumed transitively through openshmem and are never named
+# from this crate.
+openshmem = { path = "../openshmem-rs", features = ["collectives"] }
