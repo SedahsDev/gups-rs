@@ -60,7 +60,7 @@ jobs:
           # new collectives). On this branch check out the PR head so CI can
           # pass; on main runs use main, which carries the same surface once
           # openshmem-rs#42 merges. Merge order: openshmem-rs#42 first.
-          ref: ${{ github.event.pull_request.head.ref == 'port/openshmem-only' && 'feat/consumer-surface' || 'main' }}
+          ref: main
           path: workflow/openshmem-rs
 
       - name: Install native build dependencies

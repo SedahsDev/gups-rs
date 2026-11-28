@@ -83,14 +83,18 @@ impl Table {
     ///
     /// Same completion semantics as [`Table::xor_remote`].
     pub fn add_remote(&self, pe: usize, index: usize, value: u64) {
+        eprintln!("A1: add_remote pe={pe} enter");
         let byte_offset = self.offset + index * std::mem::size_of::<u64>();
+        eprintln!("A2: pre-atomic offset={byte_offset}");
         if let Err(error) = rma::atomic_add::<u64>(pe, byte_offset, value) {
             eprintln!("atomic add failed on PE {pe} index {index}: {error}");
             return;
         }
+        eprintln!("A3: post-atomic, pre-flush");
         if let Err(error) = rma::quiet_pe(pe) {
             eprintln!("completion flush failed on PE {pe}: {error}");
         }
+        eprintln!("A4: post-flush");
     }
 }
 
@@ -127,19 +131,27 @@ pub fn reduce_sum_to_root(slot: &Table, value: u64) -> u64 {
     let root = 0;
     // Ensure PE 0's slot is zeroed (callers zero it at allocation) before
     // any PE adds into it.
+    eprintln!("[pe?] stage1-pre-barrier");
     barrier();
+    eprintln!("[pe?] stage2-post-barrier1");
     if my_pe().expect("my_pe") as usize != root {
         slot.add_remote(root, 0, value);
     }
-    // Adds are complete (`add_remote` flushes), so PE 0 reads the total.
+    // Adds are complete (`add_remote` flushes), so PE 0 reads the slot and
+    // adds its OWN contribution: the root never atomic-adds into the slot
+    // (that would race with its own local read), so its value must be
+    // summed here. Without this the verification total silently counts
+    // only the non-root PEs' errors.
+    eprintln!("[pe?] stage3-post-add-pre-barrier2");
     barrier();
+    eprintln!("[pe?] stage4-post-barrier2");
     if my_pe().expect("my_pe") as usize == root {
         // SAFETY: the slot's local pointer was validated against the
         // registered symmetric heap by `malloc_local_ptr` and stays valid
         // while the library state lives; slot 0 was allocated by the caller.
         unsafe {
             let local = symheap::malloc_local_ptr(slot.ptr).expect("local pointer") as *mut u64;
-            local.read()
+            local.read() + value
         }
     } else {
         0
@@ -162,8 +174,14 @@ mod tests {
     /// the rest reuse the live session. Never finalized here — re-init after
     /// finalize is unsupported.
     fn shmem_or_live() {
-        if let Err(Error::AlreadyInitialized) = openshmem::init::init() {
+        match openshmem::init::init() {
+            Ok(()) => {}
             // Another test already initialized this process; reuse it.
+            Err(Error::AlreadyInitialized) => {}
+            // Any other failure is fatal: falling through would turn
+            // every subsequent my_pe()/n_pes() call into a confusing
+            // not-initialized error instead of the real one.
+            Err(e) => panic!("openshmem init failed: {e:?}"),
         }
     }
 
@@ -198,6 +216,10 @@ mod tests {
         let size = n_pes().expect("n_pes");
         let mut table = Table::alloc(1).expect("table allocation");
         table.as_mut_slice().fill(0);
+        // Every PE must finish its fill before any peer XORs into its
+        // slot — otherwise an early incoming XOR is wiped by the local
+        // fill and the assert below flakes.
+        barrier();
 
         if size > 1 {
             let peer = (rank + 1) % size;
@@ -229,18 +251,23 @@ mod tests {
     #[test]
     #[ignore = "requires a PMIx launcher (prterun) for multi-process setup"]
     fn test_allreduce_u64_multiprocess() {
+        eprintln!("T1: pre-init");
         shmem_or_live();
+        eprintln!("T2: post-init");
 
         let rank = my_pe().expect("my_pe") as u64;
         let size = n_pes().expect("n_pes") as u64;
+        eprintln!("T3: rank={rank} size={size}");
         let mut slot = Table::alloc(1).expect("reduce slot");
+        eprintln!("T4: post-alloc");
         slot.as_mut_slice()[0] = 0;
+        eprintln!("T5: post-zero");
 
-        // Each rank contributes its rank number; the root should see
-        // 0+1+...+(size-1), every other PE reports 0.
-        let result = reduce_sum_to_root(&slot, rank);
+        // Each rank contributes rank + 1 (NONZERO on the root too, so the
+        // test actually proves the root sums its own contribution).
+        let result = reduce_sum_to_root(&slot, rank + 1);
         if rank == 0 {
-            let expected: u64 = (0..size).sum();
+            let expected: u64 = (0..size).map(|r| r + 1).sum();
             assert_eq!(
                 result, expected,
                 "rooted SUM should equal the sum of all ranks"

@@ -15,7 +15,7 @@
   symmetric-heap allocation (`AllocMode::Allocate` via
   `SHMEM_SYMMETRIC_HEAP_ALLOCATE=ucx`, set by `main` before init);
   remote updates are `rma::atomic_xor::<u64>` + `rma::quiet_pe`; barrier
-  and the verification reduction ride `coll::barrier` / `coll::collect`.
+  and the verification reduction rides `coll::barrier` plus a rooted sum (symmetric scratch slot + `atomic_add` to PE 0 — see PR body).
 - `src/main.rs` probe block replaced by `openshmem::init()` / `my_pe` /
   `n_pes`; the per-1024-iteration progress drain is deleted (OpenSHMEM
   progress model — every call self-progresses).
