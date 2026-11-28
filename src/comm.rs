@@ -70,13 +70,16 @@ impl Table {
     /// later barrier completes while verification reads the table. Batching
     /// the flush is a follow-up, not a semantic change.
     ///
-    /// The AMO itself uses the post-semantics family (`atomic_xor_post`):
-    /// the strict `atomic_xor` waits for the op's completion *inside the
-    /// call* and then the `quiet_pe` flush below waited again on an empty
-    /// endpoint — two serialized round trips per update. Posting first and
-    /// letting the single `quiet_pe` carry the remote completion matches
-    /// SHMEM's AMO contract exactly (ops are only guaranteed complete at
-    /// quiet) with one round trip.
+    /// The AMO uses the post-semantics family (`atomic_xor_post`). Note the
+    /// honest completion story (ucx-rs #234): BOTH families local-complete
+    /// inside libucp before returning (`ucp_atomic_post` runs its own
+    /// `ucp_rma_wait` since UCX 1.13), and for BOTH the `quiet_pe` below is
+    /// the remote completion — SHMEM's lower bound for non-fetch AMOs.
+    /// What `post` removes relative to strict `atomic_xor` is the
+    /// above-UCX request and the `complete_amo` completion spin, not a
+    /// network round trip. The caller-visible contract is unchanged:
+    /// `xor_remote` still flushes before returning, so no update can land
+    /// after a later barrier completes while verification reads the table.
     pub fn xor_remote(&self, pe: usize, index: usize, datum: u64) {
         let byte_offset = self.offset + index * std::mem::size_of::<u64>();
         if let Err(error) = rma::atomic_xor_post::<u64>(pe, byte_offset, datum) {
@@ -90,7 +93,7 @@ impl Table {
     /// Atomically add `value` into PE `pe`'s table slot `index` (remote peer).
     ///
     /// Same completion semantics as [`Table::xor_remote`] — post-semantics
-    /// AMO, remote completion at the single `quiet_pe`.
+    /// AMO (local completion in-call; remote completion at the `quiet_pe`).
     pub fn add_remote(&self, pe: usize, index: usize, value: u64) {
         let byte_offset = self.offset + index * std::mem::size_of::<u64>();
         if let Err(error) = rma::atomic_add_post::<u64>(pe, byte_offset, value) {
