@@ -17,3 +17,14 @@ categories = ["science"]
 # and ucc are consumed transitively through openshmem and are never named
 # from this crate.
 openshmem = { path = "../openshmem-rs", features = ["collectives"] }
+
+# Release profile: cross-crate inlining matters for this benchmark. The
+# openshmem/ucx-rs wrapper stack sits on the per-update hot path, and
+# without LTO the cross-crate calls (peer lookup, AMO post, quiet) stay
+# real indirect call frames. A Ghidra audit of the no-LTO binary found
+# hot_peer_and_address/quiet_pe/post thunk as non-inlined GOT calls; fat
+# LTO + one codegen unit collapses them (+19% GUP/s on the np2 smoke,
+# 0.0412 -> 0.0490 median, interleaved A/B, Beast).
+[profile.release]
+lto = "fat"
+codegen-units = 1

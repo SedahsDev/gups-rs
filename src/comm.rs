@@ -69,9 +69,17 @@ impl Table {
     /// flushed (`quiet_pe`) before returning, so no update can land after a
     /// later barrier completes while verification reads the table. Batching
     /// the flush is a follow-up, not a semantic change.
+    ///
+    /// The AMO itself uses the post-semantics family (`atomic_xor_post`):
+    /// the strict `atomic_xor` waits for the op's completion *inside the
+    /// call* and then the `quiet_pe` flush below waited again on an empty
+    /// endpoint — two serialized round trips per update. Posting first and
+    /// letting the single `quiet_pe` carry the remote completion matches
+    /// SHMEM's AMO contract exactly (ops are only guaranteed complete at
+    /// quiet) with one round trip.
     pub fn xor_remote(&self, pe: usize, index: usize, datum: u64) {
         let byte_offset = self.offset + index * std::mem::size_of::<u64>();
-        if let Err(error) = rma::atomic_xor::<u64>(pe, byte_offset, datum) {
+        if let Err(error) = rma::atomic_xor_post::<u64>(pe, byte_offset, datum) {
             eprintln!("atomic XOR failed on PE {pe} index {index}: {error}");
             return;
         }
@@ -81,10 +89,11 @@ impl Table {
     }
     /// Atomically add `value` into PE `pe`'s table slot `index` (remote peer).
     ///
-    /// Same completion semantics as [`Table::xor_remote`].
+    /// Same completion semantics as [`Table::xor_remote`] — post-semantics
+    /// AMO, remote completion at the single `quiet_pe`.
     pub fn add_remote(&self, pe: usize, index: usize, value: u64) {
         let byte_offset = self.offset + index * std::mem::size_of::<u64>();
-        if let Err(error) = rma::atomic_add::<u64>(pe, byte_offset, value) {
+        if let Err(error) = rma::atomic_add_post::<u64>(pe, byte_offset, value) {
             eprintln!("atomic add failed on PE {pe} index {index}: {error}");
             return;
         }
