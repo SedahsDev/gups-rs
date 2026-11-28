@@ -55,6 +55,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: SedahsDev/openshmem-rs
+          # openshmem-rs main carries the consumer-surface API this port
+          # depends on (AllocMode::Allocate symmetric heap, malloc_local_ptr,
+          # nb-RMA, new collectives — merged in openshmem-rs#42).
           ref: main
           path: workflow/openshmem-rs
 
