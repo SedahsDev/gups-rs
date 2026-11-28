@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: SedahsDev/ucx-rs
-          ref: main
+          ref: master
           path: workflow/ucx-rs
 
       - name: Check out pmix-rs
